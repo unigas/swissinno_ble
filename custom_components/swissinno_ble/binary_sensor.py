@@ -1,14 +1,11 @@
 import logging
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 
-from homeassistant.components import bluetooth
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.bluetooth import (
-    BluetoothScanningMode,
     BluetoothServiceInfoBleak,
-    async_register_callback,
     async_track_unavailable,
 )
 from homeassistant.config_entries import ConfigEntry
@@ -16,8 +13,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo
 
+from .advertisements import async_subscribe_advertisements
 from .const import (
-    ADVERTISEMENT_MATCHER,
     DATA_COORDINATOR,
     DATA_IDENTITY,
     DOMAIN,
@@ -28,7 +25,6 @@ from .const import (
 )
 from .coordinator import TrapObservation, TrapObservationCoordinator
 from .decoder import decode_frame
-from .freshness import is_fresh_advertisement
 from .identity import TrapIdentityMap
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,26 +40,14 @@ async def async_setup_entry(
     entity_registry = er.async_get(hass)
     coordinator: TrapObservationCoordinator = hass.data[DOMAIN][DATA_COORDINATOR]
     identities: TrapIdentityMap = hass.data[DOMAIN][DATA_IDENTITY]
-    tracked_addresses: dict[str, str] = {}
+    tracked_advertisements: dict[str, tuple[str, float, bytes]] = {}
+    expired_advertisements: dict[str, float] = {}
     cancel_trackers: dict[str, Callable[[], None]] = {}
-    accept_after = monotonic()
 
     @callback
-    def detection_callback(service_info: BluetoothServiceInfoBleak, change):
+    def detection_callback(service_info: BluetoothServiceInfoBleak):
         """Handle BLE advertisements."""
-        if not is_fresh_advertisement(service_info.time, accept_after):
-            _LOGGER.debug(
-                "Ignoring cached advertisement for %s from before integration setup",
-                service_info.address,
-            )
-            _clear_advertisement_history(hass, service_info.address)
-            return
-
-        man = service_info.manufacturer_data
-        if MANUFACTURER_ID not in man:
-            return
-
-        payload = man[MANUFACTURER_ID]
+        payload = service_info.manufacturer_data[MANUFACTURER_ID]
         frame = decode_frame(payload)
         if not frame:
             return
@@ -73,6 +57,22 @@ async def async_setup_entry(
         )
         if trap_id is None:
             return
+        if (expired_at := expired_advertisements.get(trap_id)) is not None:
+            if service_info.time <= expired_at:
+                return
+            del expired_advertisements[trap_id]
+        tracked = tracked_advertisements.get(trap_id)
+        if tracked is not None:
+            _, previous_time, previous_payload = tracked
+            if service_info.time < previous_time or (
+                service_info.time == previous_time and payload == previous_payload
+            ):
+                return
+        tracked_advertisements[trap_id] = (
+            service_info.address,
+            service_info.time,
+            payload,
+        )
         rssi = service_info.rssi
 
         # Versions before 1.0.16 used manufacturer-data bytes in the unique ID.
@@ -115,16 +115,16 @@ async def async_setup_entry(
             sensors[trap_id] = entity
             async_add_entities([entity], update_before_add=True)
 
-        if tracked_addresses.get(trap_id) != service_info.address:
+        if tracked is None or tracked[0] != service_info.address:
             if cancel := cancel_trackers.pop(trap_id, None):
                 cancel()
 
             @callback
-            def unavailable_callback(_service_info, trap_id=trap_id):
+            def unavailable_callback(expired_info, trap_id=trap_id):
+                expired_advertisements[trap_id] = expired_info.time
                 sensors[trap_id].set_unavailable()
                 coordinator.set_unavailable(trap_id)
 
-            tracked_addresses[trap_id] = service_info.address
             cancel_trackers[trap_id] = async_track_unavailable(
                 hass,
                 unavailable_callback,
@@ -132,6 +132,7 @@ async def async_setup_entry(
                 connectable=False,
             )
 
+        advertisement_age = max(0.0, monotonic() - service_info.time)
         # Cache before publishing so sensor setup can safely finish after the
         # synchronous Bluetooth history replay performed during registration.
         coordinator.update(
@@ -141,20 +142,14 @@ async def async_setup_entry(
                 battery_v=frame.battery_volts,
                 legacy_trap_ids=frame.legacy_trap_ids,
                 model=frame.model,
-                last_seen=datetime.now(UTC),
+                last_seen=datetime.now(UTC) - timedelta(seconds=advertisement_age),
             ),
             is_tripped=frame.is_tripped,
         )
-        _clear_advertisement_history(hass, service_info.address)
 
-    cancel_callback = async_register_callback(
-        hass,
-        detection_callback,
-        ADVERTISEMENT_MATCHER,
-        BluetoothScanningMode.PASSIVE,
+    async_subscribe_advertisements(
+        hass, entry, detection_callback, connectable=False
     )
-
-    entry.async_on_unload(cancel_callback)
 
     @callback
     def cancel_unavailable_trackers() -> None:
@@ -165,14 +160,6 @@ async def async_setup_entry(
     entry.async_on_unload(cancel_unavailable_trackers)
 
     _LOGGER.info("SWISSINNO BLE: Bluetooth scanner callback registered.")
-
-
-def _clear_advertisement_history(hass: HomeAssistant, address: str) -> None:
-    """Ensure the next identical trap advertisement reaches the callback."""
-    if clear_history := getattr(
-        bluetooth, "async_clear_advertisement_history", None
-    ):
-        clear_history(hass, address)
 
 
 class SwissinnoTrapSensor(BinarySensorEntity):
