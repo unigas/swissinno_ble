@@ -182,12 +182,16 @@ class MetadataTests(unittest.TestCase):
         self.assertIn("coordinator.register_listener(update_sensors)", sensor_source)
 
     def test_cached_status_is_rejected_and_last_seen_is_exposed(self):
+        advertisement_source = (INTEGRATION / "advertisements.py").read_text(
+            encoding="utf-8"
+        )
         binary_source = (INTEGRATION / "binary_sensor.py").read_text(
             encoding="utf-8"
         )
         sensor_source = (INTEGRATION / "sensor.py").read_text(encoding="utf-8")
         self.assertIn(
-            "is_fresh_advertisement(service_info.time, accept_after)", binary_source
+            "is_fresh_advertisement(service_info.time, accept_after)",
+            advertisement_source,
         )
         self.assertIn("last_seen=datetime.now(UTC)", binary_source)
         self.assertIn("SensorDeviceClass.TIMESTAMP", sensor_source)
@@ -241,23 +245,13 @@ class MetadataTests(unittest.TestCase):
         self.assertIn('manufacturer_payload=%s', binary_source)
         self.assertIn('payload.hex(" ").upper()', binary_source)
 
-    def test_repeated_manufacturer_advertisements_are_delivered(self):
-        binary_source = (INTEGRATION / "binary_sensor.py").read_text(
-            encoding="utf-8"
-        )
+    def test_manifest_discovers_manufacturer_advertisements(self):
         manifest = json.loads(
             (INTEGRATION / "manifest.json").read_text(encoding="utf-8")
         )
         self.assertEqual(
             manifest["bluetooth"],
             [{"connectable": False, "manufacturer_id": 3003}],
-        )
-        self.assertIn("async_clear_advertisement_history", binary_source)
-        self.assertGreaterEqual(
-            binary_source.count(
-                "_clear_advertisement_history(hass, service_info.address)"
-            ),
-            2,
         )
 
     def test_entities_have_stable_explicit_icons(self):

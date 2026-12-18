@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep Home Assistant's Bluetooth history available for Connect SuperCat remote
+  reset over ESPHome proxies. Repeated advertisements still update Last seen and
+  RSSI.
 - Prevent duplicate trap devices when a trap changes Bluetooth address (for
   example after a battery change) or a proxy reports its advertisement under a
   corrupted or unrelated address. The payload hardware ID is bound to the

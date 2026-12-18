@@ -1,21 +1,16 @@
 """Button platform for SWISSINNO BLE traps."""
 
 import logging
-from time import monotonic
 
-from homeassistant.components.bluetooth import (
-    BluetoothScanningMode,
-    BluetoothServiceInfoBleak,
-    async_register_callback,
-)
+from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo
 
+from .advertisements import async_subscribe_advertisements
 from .const import (
-    CONNECTABLE_ADVERTISEMENT_MATCHER,
     DATA_IDENTITY,
     DOMAIN,
     MANUFACTURER_ID,
@@ -24,7 +19,6 @@ from .const import (
     normalized_address,
 )
 from .decoder import decode_frame, supports_remote_reset
-from .freshness import is_fresh_advertisement
 from .reset import async_reset_trap
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,25 +30,12 @@ async def async_setup_entry(
     """Set up Reset Trap buttons."""
     _LOGGER.info("SWISSINNO BLE: Setting up Reset Trap buttons")
 
-    buttons = {}
+    buttons: dict[str, tuple[SwissinnoResetButton, float]] = {}
     entity_registry = er.async_get(hass)
-    accept_after = monotonic()
 
     @callback
-    def detection_callback(service_info: BluetoothServiceInfoBleak, change):
-        if not is_fresh_advertisement(service_info.time, accept_after):
-            _LOGGER.debug(
-                "Ignoring cached reset-button advertisement for %s",
-                service_info.address,
-            )
-            return
-
-        manufacturer_data = service_info.manufacturer_data
-
-        if MANUFACTURER_ID not in manufacturer_data:
-            return
-
-        payload = manufacturer_data[MANUFACTURER_ID]
+    def detection_callback(service_info: BluetoothServiceInfoBleak):
+        payload = service_info.manufacturer_data[MANUFACTURER_ID]
         frame = decode_frame(payload)
         if frame is None or not supports_remote_reset(payload):
             return
@@ -64,6 +45,9 @@ async def async_setup_entry(
             frame.trap_id, normalized_address(address)
         )
         if trap_id is None:
+            return
+        existing = buttons.get(trap_id)
+        if existing is not None and service_info.time < existing[1]:
             return
 
         # Versions before 1.0.16 used changing advertisement bytes in the
@@ -82,8 +66,10 @@ async def async_setup_entry(
                     )
                     break
 
-        if (existing := buttons.get(trap_id)) is not None:
-            existing.address = address
+        if existing is not None:
+            button, _ = existing
+            button.address = address
+            buttons[trap_id] = (button, service_info.time)
             return
 
         _LOGGER.info(
@@ -95,18 +81,13 @@ async def async_setup_entry(
         button = SwissinnoResetButton(
             hass, address, trap_id, frame.model
         )
-        buttons[trap_id] = button
+        buttons[trap_id] = (button, service_info.time)
 
         async_add_entities([button])
 
-    cancel = async_register_callback(
-        hass,
-        detection_callback,
-        CONNECTABLE_ADVERTISEMENT_MATCHER,
-        BluetoothScanningMode.PASSIVE,
+    async_subscribe_advertisements(
+        hass, entry, detection_callback, connectable=True
     )
-
-    entry.async_on_unload(cancel)
 
 
 class SwissinnoResetButton(ButtonEntity):
