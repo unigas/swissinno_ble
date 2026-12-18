@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.31
 
 - Keep Home Assistant's Bluetooth history available for Connect SuperCat remote
   reset over ESPHome proxies. Repeated advertisements still update Last seen and
